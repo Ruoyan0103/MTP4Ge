@@ -26,6 +26,8 @@ Usage:
         --lammps "srun /projappl/project_2012355/CODE/lammps-MTP/src/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import sys
@@ -36,6 +38,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 from utils import _mlp_env, calc_efs, write_bare_cfg
+import lammps_pair
 from energy_volume import DEFAULT_LAMMPS, _run_lammps_energy
 
 MLP_DEFAULT = "/scratch/project_2012355/Paper_3/mlip-3-prune/bin/mlp"
@@ -322,7 +325,7 @@ def run(
             np.array(energies) / n_atom,
         )
         e_min = np.min(results[name][1])
-        print(f"    E_min/atom (MTP) = {e_min:.4f} eV  ({len(ev)} points)")
+        print(f"    E_min/atom ({lammps_pair.model_label(pot)}) = {e_min:.4f} eV  ({len(ev)} points)")
 
     # --- Write text data ---
     txt = outdir / "multiphase_ev.txt"
@@ -362,7 +365,7 @@ def run(
             # MTP: line with circle markers
             ax.plot(
                 vpa, epa, "-", color=color, markersize=4, lw=1.5,
-                label=f"{name} MTP",
+                label=f"{name} {lammps_pair.model_label(pot)}",
             )
 
             # DFT: diamond markers, same color, slightly transparent
@@ -378,7 +381,7 @@ def run(
         backend_tag = "" if backend == "mlp" else " (LAMMPS)"
         ax.set_xlabel("Volume per atom (Å³)", fontsize=12)
         ax.set_ylabel("Energy per atom (eV)", fontsize=12)
-        ax.set_title(f"MTP{backend_tag} vs DFT Multi-Phase E-V Curves — Ge", fontsize=13)
+        ax.set_title(f"{lammps_pair.model_label(pot)}{backend_tag} vs DFT Multi-Phase E-V Curves — Ge", fontsize=13)
         ax.legend(fontsize=8, ncol=2, loc="lower left",
                   frameon=True, facecolor="white", framealpha=0.8)
         ax.grid(True, linestyle="--", linewidth=0.5, alpha=0.7)
@@ -412,9 +415,10 @@ def main() -> None:
                         help="Number of volume points per phase (default: 21)")
     parser.add_argument("--vol-range", type=float, default=0.70,
                         help="Fractional volume range (default: 0.70 -> +/-35%%)")
-    parser.add_argument("--backend", choices=["mlp", "lammps"], default="mlp",
+    parser.add_argument("--backend", choices=["mlp", "lammps", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' calculate_efs (default) or "
-                             "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load)")
+                             "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--mlp", default=MLP_DEFAULT,
                         help="mlp binary path (--backend mlp only)")
     parser.add_argument("--lammps", default=DEFAULT_LAMMPS,
@@ -425,11 +429,12 @@ def main() -> None:
         default=DFT_DATA_DEFAULT,
         help="Path to DFT reference directory (default: ilearn Fig2)",
     )
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "multiphase_ev"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "multiphase_ev"
     else:
         outdir = Path(args.outdir)
 

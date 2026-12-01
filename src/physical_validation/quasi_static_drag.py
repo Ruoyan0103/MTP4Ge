@@ -24,6 +24,8 @@ Usage:
         --a0 5.7547 --lammps "srun /projappl/project_2012355/CODE/lammps-MTP/src/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import sys
@@ -35,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 from utils import calc_efs
 from mtp_calculator import MTPLammpsCalculator
+import lammps_pair
 from energy_volume import DEFAULT_LAMMPS
 
 MLP_DEFAULT = "/scratch/project_2012355/Paper_3/mlip-3-prune/bin/mlp"
@@ -370,7 +373,7 @@ def run(
             ax_f = axes[1, col]
 
             # --- Energy ---
-            ax_e.plot(disp, dE, '-o', color="tab:blue", lw=1.5, label="MTP")
+            ax_e.plot(disp, dE, '-o', color="tab:blue", lw=1.5, label=lammps_pair.model_label(pot))
             ax_e.axhline(0, color="gray", lw=0.8, ls="--")
 
             dft_path = DFT_REF_MAP.get(label)
@@ -388,7 +391,7 @@ def run(
             # --- Force components ---
             mtp_f = {"Fx": Fx, "Fy": Fy, "Fz": Fz}
             for fl in ["Fx", "Fy", "Fz"]:
-                ax_f.plot(disp, mtp_f[fl], '-o', color=fc[fl], lw=1.0, label=f"MTP {fl}")
+                ax_f.plot(disp, mtp_f[fl], '-o', color=fc[fl], lw=1.0, label=f"{lammps_pair.model_label(pot)} {fl}")
             ax_f.axhline(0, color="gray", lw=0.8, ls="--")
 
             if dft_path:
@@ -404,7 +407,7 @@ def run(
             ax_f.legend(fontsize=6, markerscale=0.8, ncol=2)
 
         backend_tag = "" if backend == "mlp" else " (LAMMPS)"
-        fig.suptitle(f"Quasi-static drag - Ge MTP{backend_tag}  (a0={a0:.3f} A)", fontsize=13)
+        fig.suptitle(f"Quasi-static drag - Ge {lammps_pair.model_label(pot)}{backend_tag}  (a0={a0:.3f} A)", fontsize=13)
         fig.tight_layout()
         png = outdir / "qsd.png"
         fig.savefig(png, dpi=150)
@@ -430,19 +433,21 @@ def main() -> None:
                         help="Output directory (default: results/tests/<pot's parent dir "
                              "name>/quasi_static_drag, e.g. --pot results/potentials/pot_660277/pot.almtp "
                              "-> results/tests/pot_660277/quasi_static_drag)")
-    parser.add_argument("--backend", choices=["mlp", "lammps"], default="mlp",
+    parser.add_argument("--backend", choices=["mlp", "lammps", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' calculate_efs (default) or "
-                             "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load)")
+                             "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--mlp", default=MLP_DEFAULT,
                         help="mlp binary path (--backend mlp only)")
     parser.add_argument("--lammps", default=DEFAULT_LAMMPS,
                         help="LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              f"(--backend lammps only; default: {DEFAULT_LAMMPS})")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "quasi_static_drag"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "quasi_static_drag"
     else:
         outdir = Path(args.outdir)
 

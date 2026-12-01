@@ -56,6 +56,8 @@ Usage:
         --lammps /projappl/project_2012355/CODE/lammps-stable_23Jun2022_update4-EPH/src/lmp_mpi
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import shlex
 import subprocess
@@ -83,6 +85,8 @@ def _pair_block(backend: str, pot_path: str) -> str:
         return f"pair_style  mlip load_from={pot_path} select=FALSE\npair_coeff  * *"
     if backend == "lammps-sw":
         return lammps_pair.sw_block(pot_path).rstrip("\n")
+    if backend == "quip":
+        return lammps_pair.quip_block(pot_path).rstrip("\n")
     return _PAIR_STYLE_BLOCKS[backend](pot_path)
 
 # Fixed stage lengths (steps, 1 fs timestep); the quench length is derived
@@ -193,7 +197,7 @@ unfix       npt4
 
 write_data  amorphous.lammps
 """
-    (workdir / "in.amorphous").write_text(lammps_in)
+    (workdir / "in.amorphous").write_text(lammps_pair.set_mass(lammps_in, pot_path))
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +270,7 @@ mass        1 {_GE_MASS_AMU}
 {neigh}
 {_relax_block("diam", cn_cutoff, "diamond_relaxed.lammps")}
 """
-    (workdir / "in.energy").write_text(text)
+    (workdir / "in.energy").write_text(lammps_pair.set_mass(text, pot_path))
 
 
 def _parse_results(log_path: Path) -> dict[str, float]:
@@ -278,13 +282,15 @@ def _parse_results(log_path: Path) -> dict[str, float]:
     return res
 
 
-def _last_dump_frame_to_data(dump: Path, data_out: Path) -> None:
+def _last_dump_frame_to_data(dump: Path, data_out: Path, pot=None) -> None:
     """Write the last frame of a LAMMPS dump as a LAMMPS data file (atomic style)."""
     from ase.io import read, write
     atoms = read(str(dump), index=-1, format="lammps-dump-text")
     atoms.set_chemical_symbols(["Ge"] * len(atoms))
     atoms.wrap()
     write(str(data_out), atoms, format="lammps-data", specorder=["Ge"], atom_style="atomic")
+    if lammps_pair.is_quip(pot):
+        lammps_pair.add_type_labels(data_out)
 
 
 def amorphous_energy(
@@ -314,7 +320,7 @@ def amorphous_energy(
             raise FileNotFoundError(f"neither {data_file} nor {dump} exists")
         print(f"  {data_file.name} missing — using the last frame of {dump.name}")
         data_file = workdir / "amorphous_from_dump.lammps"
-        _last_dump_frame_to_data(dump, data_file)
+        _last_dump_frame_to_data(dump, data_file, pot)
 
     write_energy_input(workdir, data_file.resolve(), str(Path(pot).resolve()), backend,
                        a0_diamond, n_cells_diamond, cn_cutoff)
@@ -535,7 +541,7 @@ def run(
         fig, ax = plt.subplots(figsize=(8, 5))
 
         # potential's result
-        ax.plot(r, g_r, color="tab:purple", lw=1.5, label="SW" if backend == "lammps-sw" else "MTP")
+        ax.plot(r, g_r, color="tab:purple", lw=1.5, label="SW" if backend == "lammps-sw" else lammps_pair.model_label(pot))
         ax.axhline(1.0, color="gray", lw=0.8, ls="--")
 
         # Reference data overlays
@@ -593,11 +599,13 @@ def main() -> None:
                              "-> results/tests/pot_660277/amorphous_rdf)")
     parser.add_argument("--lammps", default=None,
                         help="LAMMPS command (default: lmp_mpi for --backend lammps-mlip, "
-                             f"{DEFAULT_LAMMPS_NLH} for --backend lammps-nlh/lammps-sw)")
-    parser.add_argument("--backend", choices=["lammps-mlip", "lammps-nlh", "lammps-sw"], default="lammps-mlip",
+                             f"{DEFAULT_LAMMPS_NLH} for --backend lammps-nlh/lammps-sw; "
+                             "quip: $LAMMPS_QUIP_CMD or 'srun --mpi=pmix --exact -n $SLURM_NTASKS lmp')")
+    parser.add_argument("--backend", choices=["lammps-mlip", "lammps-nlh", "lammps-sw", "quip"], default="lammps-mlip",
                         help="'lammps-mlip' (default): pair_style mlip. 'lammps-nlh': pair_style "
                              "hybrid/overlay mtp nlh, for mtp+nlh .mtp potentials. 'lammps-sw': SW + "
-                             "NLH table, --pot = its directory (src/utils/lammps_pair.py).")
+                             "NLH table, --pot = its directory (src/utils/lammps_pair.py). 'quip': LAMMPS "
+                             "pair_style quip, --pot = GAP .xml.")
     parser.add_argument("--no-energy", action="store_true",
                         help="Skip the 0 K E_a - E_c / density / coordination report")
     parser.add_argument("--from-run", default=None,
@@ -617,9 +625,11 @@ def main() -> None:
                         help="Reference experimental high-bound RDF .dat file")
     parser.add_argument("--ref-lowbound", default="src/physical_validation/reference/thermal_properties_EXP/a-Ge_rdf_lowbound.dat",
                         help="Reference experimental low-bound RDF .dat file")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
     if args.backend == "lammps-sw":
         lammps_pair.check_sw(args.pot)
+    lammps_pair.setup_backend(args, lammps_value="quip")  # quip: check --pot, default --lammps
     lammps = args.lammps or (LAMMPS_DEFAULT if args.backend == "lammps-mlip" else DEFAULT_LAMMPS_NLH)
 
     if args.from_run is not None:
@@ -637,8 +647,7 @@ def main() -> None:
     quench_rate = 1e13 if args.quick else args.quench_rate
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "amorphous_rdf"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "amorphous_rdf"
     else:
         outdir = Path(args.outdir)
 

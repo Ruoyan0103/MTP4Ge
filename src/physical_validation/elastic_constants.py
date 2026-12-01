@@ -18,6 +18,8 @@ Usage:
         --struct data/relaxed.cfg --strain 0.01
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import shlex
@@ -217,7 +219,8 @@ def _moduli_from_matrix(C_GPa: np.ndarray) -> dict:
 # Elastic constants via LAMMPS (relaxed-ion: atoms minimize at fixed strain)
 # ---------------------------------------------------------------------------
 
-def compute_elastic_constants_lammps(lammps_cmd: str, pot: str, outdir: Path) -> dict:
+def compute_elastic_constants_lammps(lammps_cmd: str, pot: str, outdir: Path,
+                                     deformation: float | None = None) -> dict:
     """
     Run the LAMMPS ELASTIC example (src/physical_validation/elastic_constant/) to compute the
     full 6×6 stiffness tensor. Unlike compute_elastic_constants, this relaxes
@@ -230,8 +233,18 @@ def compute_elastic_constants_lammps(lammps_cmd: str, pot: str, outdir: Path) ->
     run_dir = outdir / "lammps"
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    for name in ("init.mod", "displace.mod", "in.elastic"):
+    for name in ("displace.mod", "in.elastic"):
         shutil.copy(LAMMPS_ELASTIC_DIR / name, run_dir / name)
+    # init.mod as-is for MTP/SW; for a GAP .xml pot only mass 72.64 + labelmap (lammps_pair.set_mass);
+    # --deformation overrides its finite deformation size `up` (default 1e-10 is below the
+    # numerical noise of the QUIP stress — use e.g. 1e-6 for GAP)
+    init_text = lammps_pair.set_mass((LAMMPS_ELASTIC_DIR / "init.mod").read_text(), pot)
+    if deformation is not None:
+        init_text, n = re.subn(r"^variable up equal \S+", f"variable up equal {deformation:g}",
+                               init_text, flags=re.M)
+        if n != 1:
+            raise RuntimeError("no 'variable up equal' line in init.mod")
+    (run_dir / "init.mod").write_text(init_text)
 
     potential_text = lammps_pair.apply(
         (LAMMPS_ELASTIC_DIR / "potential.mod").read_text()
@@ -271,13 +284,15 @@ def run(
     lattice_const: float = 5.76,
     method: str = "mtp",
     lammps_cmd: str | None = None,
+    deformation: float | None = None,
 ) -> None:
     outdir.mkdir(parents=True, exist_ok=True)
 
     if method == "lammps":
         print(f"  Method: LAMMPS relaxed-ion elastic constants (src/physical_validation/elastic_constant/)")
-        res = compute_elastic_constants_lammps(lammps_cmd, pot, outdir)
-        method_line = "LAMMPS (relaxed-ion, src/physical_validation/elastic_constant/in.elastic)"
+        res = compute_elastic_constants_lammps(lammps_cmd, pot, outdir, deformation)
+        method_line = "LAMMPS (relaxed-ion, src/physical_validation/elastic_constant/in.elastic" + (
+            f", deformation up = {deformation:g})" if deformation is not None else ")")
     else:
         if struct is None:
             # Use 8-atom conventional cubic cell so Cartesian x/y/z align with [100]/[010]/[001]
@@ -299,7 +314,7 @@ def run(
 
     out_txt = outdir / "elastic_constants.txt"
     with open(out_txt, "w") as f:
-        f.write(f"Elastic constants — MTP potential: {pot}\n")
+        f.write(f"Elastic constants — {lammps_pair.model_label(pot)} potential: {pot}\n")
         f.write(f"Method: {method_line}\n\n")
 
         f.write("--- Cubic averages (symmetry-equivalent components averaged) ---\n")
@@ -367,19 +382,22 @@ def main() -> None:
                         help="Training YAML config (provides mlp_binary)")
     parser.add_argument("--mlp",    default=None,
                         help="Override mlp binary path")
-    parser.add_argument("--method", choices=["mtp", "lammps", "lammps-sw"], default="lammps",
+    parser.add_argument("--method", choices=["mtp", "lammps", "lammps-sw", "quip"], default="lammps",
                         help="'mtp' (default): clamped-ion, mlp calculate_efs finite differences. "
                              "'lammps': relaxed-ion, runs src/physical_validation/elastic_constant/in.elastic "
                              "(atoms minimized at each fixed strain). 'lammps-sw': the same with "
-                             "SW + NLH table (--pot = its directory).")
+                             "SW + NLH table (--pot = its directory). 'quip': the same with "
+                             "LAMMPS pair_style quip (--pot = GAP .xml).")
+    parser.add_argument("--deformation", type=float, default=None,
+                        help="--method lammps/quip: finite deformation size `up` of the ELASTIC "
+                             "example (default: init.mod's 1e-10; use 1e-6 for GAP/quip)")
     parser.add_argument("--al-config", default=DEFAULT_AL_CONFIG,
                         help="Active-learning YAML config (provides lammps_binary; --method lammps only)")
     parser.add_argument("--lammps", default=None,
                         help="Override LAMMPS command (--method lammps only), e.g. 'srun /path/to/lmp_mpi'")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
-    if args.method == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
-        args.method = "lammps"
+    lammps_pair.setup_backend(args, attr="method")
 
     mlp = args.mlp
     if mlp is None:
@@ -392,8 +410,7 @@ def main() -> None:
             lammps_cmd = yaml.safe_load(f)["lammps_binary"]
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "elastic_constants"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "elastic_constants"
     else:
         outdir = Path(args.outdir)
 
@@ -406,6 +423,7 @@ def main() -> None:
         lattice_const=args.lattice_constant,
         method=args.method,
         lammps_cmd=lammps_cmd,
+        deformation=args.deformation,
     )
 
 

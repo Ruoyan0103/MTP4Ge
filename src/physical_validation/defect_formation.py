@@ -50,6 +50,8 @@ Usage:
         --a0 5.7547 --lammps "srun /projappl/project_2012355/CODE/lammps-MTP/src/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import shlex
@@ -365,11 +367,10 @@ def _cohesive_mlp(mlp: str, pot: str, mu: float, workdir: Path,
 # Relaxation and cohesive energy via LAMMPS (pair_style hybrid/overlay mtp nlh)
 # ---------------------------------------------------------------------------
 
-def _write_lammps_data(cell: np.ndarray, pos: np.ndarray, path: Path) -> None:
+def _write_lammps_data(cell: np.ndarray, pos: np.ndarray, path: Path, pot=None) -> None:
     from ase import Atoms
-    from ase.io import write as ase_write
     atoms = Atoms(symbols=["Ge"] * len(pos), cell=cell, positions=pos, pbc=True)
-    ase_write(str(path), atoms, format="lammps-data", atom_style="atomic")
+    lammps_pair.write_data(path, atoms, pot)
 
 
 def _parse_forces_from_dump(path: Path, n_atoms: int) -> np.ndarray:
@@ -410,7 +411,7 @@ def _relax_lammps(
     workdir.mkdir(parents=True, exist_ok=True)
     n_atoms = len(pos)
 
-    _write_lammps_data(cell, pos, workdir / "structure.lammps")
+    _write_lammps_data(cell, pos, workdir / "structure.lammps", pot)
 
     box_relax_line = "" if fix_cell else "fix cellrelax all box/relax aniso 0.0"
     unfix_line = "" if fix_cell else "unfix cellrelax"
@@ -564,7 +565,7 @@ def run(pot: str, outdir: Path, a0: float,
         + (f", defect cells rattled {rattle} Å before relaxing" if rattle > 0 else "")
     )
     with open(out_txt, "w") as f:
-        f.write(f"Point defect formation energies — MTP: {pot}{engine_tag}\n")
+        f.write(f"Point defect formation energies — {lammps_pair.model_label(pot)}: {pot}{engine_tag}\n")
         f.write(f"Lattice constant a₀ = {a0:.4f} Å | Relaxation: {relax_note}\n")
         f.write(f"μ_Ge = {mu:.6f} eV/atom  (from {n_bulk}-atom bulk cell)\n")
         f.write(f"E_cohesive = {e_coh:.6f} eV/atom\n\n")
@@ -637,10 +638,11 @@ def main() -> None:
                         help="Output directory (default: results/tests/<pot's parent dir "
                              "name>/defect_formation, e.g. --pot results/potentials/pot_660277/pot.almtp "
                              "-> results/tests/pot_660277/defect_formation)")
-    parser.add_argument("--backend",    choices=["mlp", "lammps", "lammps-sw"], default="mlp",
+    parser.add_argument("--backend",    choices=["mlp", "lammps", "lammps-sw", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' relax/calculate_efs (default) or "
                              "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load) or "
-                             "'lammps-sw' (SW + NLH table, --pot = its directory)")
+                             "'lammps-sw' (SW + NLH table, --pot = its directory) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--config",     default=DEFAULT_TRAIN_CONFIG,
                         help="Training YAML (provides mlp_binary; --backend mlp only)")
     parser.add_argument("--mlp",        default=None,
@@ -648,10 +650,9 @@ def main() -> None:
     parser.add_argument("--lammps",     default=DEFAULT_LAMMPS,
                         help="LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              f"(--backend lammps only; default: {DEFAULT_LAMMPS})")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
-    if args.backend == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
-        args.backend = "lammps"
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     mlp = args.mlp
     if args.backend == "mlp" and mlp is None:
@@ -659,8 +660,7 @@ def main() -> None:
             mlp = yaml.safe_load(f)["mlp_binary"]
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "defect_formation"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "defect_formation"
     else:
         outdir = Path(args.outdir)
 

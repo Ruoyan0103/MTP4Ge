@@ -64,6 +64,8 @@ Latent heat of melting ΔH_m (two estimates)
            --lammps "srun lmp_mpi" --np 8              # T_L from tm_summary.txt
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import subprocess
 import sys
@@ -394,6 +396,10 @@ def verify_melting(stage2_dump: Path, n_atoms: int) -> tuple[bool, float, float]
 
     melted = cn_upper > 5.5 and cn_lower < 5.0
     return melted, cn_upper, cn_lower
+
+
+# Averaging window for Tm at the end of Stage 3 (ps); set by --tm-window.
+TM_WINDOW_PS = 10.0
 
 
 def extract_tm_from_log(log_path: Path, last_ps: float = 10.0) -> tuple[float, np.ndarray, np.ndarray]:
@@ -751,7 +757,7 @@ def plot_results(
     ax.hist(tm_values, bins=max(6, n_repeats // 3), edgecolor="black",
             color="tab:blue", alpha=0.7, density=False)
     ax.axvline(mean_tm, color="tab:red", lw=2, ls="-",
-               label=f"MTP Tm = {mean_tm:.1f} ± {std_tm:.1f} K")
+               label=f"{lammps_pair.model_label(None)} Tm = {mean_tm:.1f} ± {std_tm:.1f} K")
     ax.axvline(GE_TM_EXP, color="black", lw=1.5, ls="--",
                label=f"Exp. = {GE_TM_EXP} K")
     ax.set_xlabel("Tm (K)", fontsize=11)
@@ -819,7 +825,8 @@ def collect_repeat_result(
             print(f"    Melting verified: CN_upper = {cn_upper:.1f} (liquid), "
                   f"CN_lower = {cn_lower:.1f} (solid)")
 
-    tm, temps, times = extract_tm_from_log(workdir / "stage23.log")
+    tm, temps, times = extract_tm_from_log(workdir / "stage23.log", last_ps=TM_WINDOW_PS)
+    print(f"    Tm averaged over the last {TM_WINDOW_PS:g} ps of Stage 3")
     out = {"seed": seed, "tm": tm, "temps": temps, "times": times,
            "melted": melted, "cn_upper": cn_upper, "cn_lower": cn_lower}
     # Latent heat from the coexistence enthalpy balance (no extra MD).
@@ -904,7 +911,7 @@ def _summarize(all_results: list[dict], outdir: Path, pot: str | None, nx: int, 
     sem_tm = std_tm / np.sqrt(len(tm_values)) if len(tm_values) > 1 else 0.0
 
     print(f"\n{'='*60}")
-    print(f"  Melting point of diamond-cubic Ge (MTP)")
+    print(f"  Melting point of diamond-cubic Ge ({lammps_pair.model_label(pot)})")
     print(f"  Tm = {mean_tm:.2f} +- {std_tm:.2f} K  (s, n={len(tm_values)})")
     print(f"  SEM = {sem_tm:.2f} K")
     print(f"  Exp. Tm (Ge) = {GE_TM_EXP} K")
@@ -1176,9 +1183,11 @@ def main() -> None:
                         help="LAMMPS binary (default: lmp_mpi)")
     parser.add_argument("--np", type=int, default=1,
                         help="MPI processes per repeat (default: 1)")
-    parser.add_argument("--backend", choices=["lammps", "lammps-sw"], default="lammps",
+    parser.add_argument("--backend", choices=["lammps", "lammps-sw", "quip"], default="lammps",
                         help="'lammps' (default): pair_style mtp+nlh. 'lammps-sw': SW + NLH table, "
-                             "--pot = its directory (src/utils/lammps_pair.py)")
+                             "--pot = its directory (src/utils/lammps_pair.py). 'quip': LAMMPS "
+                             "pair_style quip, --pot = GAP .xml; use e.g. --lammps 'srun --mpi=pmix --exact lmp' "
+                             "--np N (srun gets -n N inserted)")
 
     parser.add_argument("--a0", type=float, default=5.7567,
                         help="Diamond lattice constant in A (default: 5.7567, MTP eq.)")
@@ -1190,6 +1199,8 @@ def main() -> None:
                              "results/tests/melting_point if --pot is omitted with --aggregate)")
     parser.add_argument("--quick", action="store_true",
                         help="Quick test: 4x4x8 cell, 1 repeat, short runs")
+    parser.add_argument("--tm-window", type=float, default=10.0,
+                        help="Average T over the last N ps of the NpH stage for Tm (default 10)")
     parser.add_argument("--no-verify-melting", action="store_true",
                         help="Skip CN check after Stage 2")
 
@@ -1213,15 +1224,18 @@ def main() -> None:
     lh.add_argument("--lh-steps-prod", type=int, default=15_000,
                     help="Production steps per T (default 15000 = 30 ps)")
 
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
 
     if not args.aggregate and args.pot is None:
         parser.error("--pot is required unless --aggregate is set")
-    if args.backend == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
+    lammps_pair.setup_backend(args, default_lammps="lmp_mpi")
     if args.latent_heat and args.aggregate:
         parser.error("--latent-heat and --aggregate are separate modes (--latent-heat "
                      "re-aggregates by itself)")
+
+    global TM_WINDOW_PS
+    TM_WINDOW_PS = args.tm_window
 
     if args.quick:
         print("=== Quick mode ===")
@@ -1239,8 +1253,7 @@ def main() -> None:
 
     if args.outdir is None:
         if args.pot is not None:
-            run_name = Path(args.pot).resolve().parent.name
-            outdir = Path("results/tests") / run_name / "melting_point"
+            outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "melting_point"
         else:
             outdir = Path("results/tests/melting_point")
     else:

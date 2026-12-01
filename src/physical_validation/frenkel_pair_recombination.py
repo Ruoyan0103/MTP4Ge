@@ -81,6 +81,8 @@ Usage:
         --max-steps 30 --outdir /tmp/fp_smoke
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import sys
 from pathlib import Path
@@ -447,18 +449,18 @@ def main() -> None:
     p.add_argument("--max-steps", type=int, default=200, help="Max NEB BFGS steps (default: 200)")
     p.add_argument("--outdir", default=None,
                    help=f"Output directory (default: results/tests/<pot's parent dir name>/{TEST_NAME})")
-    p.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw"], default="lammps",
+    p.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw", "quip"], default="lammps",
                    help="'lammps' (pair_style mtp+nlh, default — required for mtp+nlh pots), "
-                        "'lammps-sw' (SW + NLH table, --pot = its directory) or 'mlp'")
+                        "'lammps-sw' (SW + NLH table, --pot = its directory), "
+                        "'quip' (LAMMPS pair_style quip, --pot = GAP .xml) or 'mlp'")
     p.add_argument("--config", default=DEFAULT_TRAIN_CONFIG,
                    help="Training YAML (provides mlp_binary; --backend mlp only)")
     p.add_argument("--mlp", default=None, help="Override mlp binary path (--backend mlp only)")
     p.add_argument("--lammps", default=DEFAULT_LAMMPS,
                    help=f"LAMMPS command (--backend lammps only; default: {DEFAULT_LAMMPS})")
+    lammps_pair.add_cli_args(p)
     args = p.parse_args()
-    if args.backend == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
-        args.backend = "lammps"
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     mlp = args.mlp
     if args.backend == "mlp" and mlp is None:
@@ -466,7 +468,7 @@ def main() -> None:
             mlp = yaml.safe_load(f)["mlp_binary"]
 
     if args.outdir is None:
-        outdir = Path("results/tests") / Path(args.pot).resolve().parent.name / TEST_NAME
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / TEST_NAME
     else:
         outdir = Path(args.outdir)
 
