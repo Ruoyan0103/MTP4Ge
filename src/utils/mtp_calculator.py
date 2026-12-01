@@ -6,12 +6,16 @@ relaxation steps, where accuracy matters more than throughput):
 
   MTPCalculator       - wraps `mlp calculate_efs`.
   MTPLammpsCalculator - wraps LAMMPS (pair_style hybrid/overlay mtp nlh, via
-                         config/lammps/phonon_dispersion_mtp.in). Needed for
+                         config/lammps/phonon_dispersion_mtp.in; the pair block is
+                         swapped by src/utils/lammps_pair.py for a SW directory or a
+                         GAP .xml --pot -> pair_style quip). Needed for
                          potentials trained with a radial basis type that
                          `mlp calculate_efs` cannot load ("Wrong radial basis
                          type") — see src/physical_validation/elastic_constant/potential.mod
                          for the same workaround used for elastic constants.
 """
+
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
 
 import re
 import shlex
@@ -123,12 +127,9 @@ class MTPLammpsCalculator(Calculator):
 
     def calculate(self, atoms=None, properties=None, system_changes=all_changes):
         Calculator.calculate(self, atoms, properties, system_changes)
-        from ase.io import write as ase_write
-
         with tempfile.TemporaryDirectory() as tmpdir:
             workdir = Path(tmpdir)
-            ase_write(str(workdir / "structure.lammps"), atoms,
-                      format="lammps-data", atom_style="atomic")
+            lammps_pair.write_data(workdir / "structure.lammps", atoms, self.pot)
 
             text = (
                 LAMMPS_TEMPLATE.read_text()

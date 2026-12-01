@@ -187,7 +187,8 @@ def coordination_number(r: np.ndarray, g_r: np.ndarray,
     """Integrate g(r) to get coordination number up to r_cutoff."""
     mask = r <= r_cutoff
     dr = r[1] - r[0]
-    return float(4.0 * np.pi * rho * np.trapezoid(g_r[mask] * r[mask] ** 2, r[mask]))
+    trapezoid = getattr(np, "trapezoid", None) or np.trapz  # numpy < 2.0 (ovito-env) has only trapz
+    return float(4.0 * np.pi * rho * trapezoid(g_r[mask] * r[mask] ** 2, r[mask]))
 
 
 def load_ref_rdf(path: str | None) -> tuple[np.ndarray | None, np.ndarray | None]:

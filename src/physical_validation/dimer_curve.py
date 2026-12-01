@@ -30,6 +30,8 @@ The LAMMPS command defaults to energy_volume.DEFAULT_LAMMPS, prefixed with
 `srun` automatically when run inside a SLURM job; --lammps overrides it.
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import os
 import sys
@@ -38,7 +40,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 from energy_volume import DEFAULT_LAMMPS, _run_lammps_energy  # noqa: E402
+import lammps_pair  # noqa: E402
 
 REF_DIR = Path(__file__).parent / "reference" / "dimer_energy"
 NLH_REF = REF_DIR / "dimer_NLH.dat"
@@ -90,7 +94,7 @@ def run(
     # --- Write data (same 2-column format as the original join.out) ---
     txt = outdir / "dimer_curve_mtp.txt"
     with open(txt, "w") as f:
-        f.write(f"# Ge-Ge dimer curve (LAMMPS, pair_style mtp+nlh)  |  pot: {pot}\n")
+        f.write(f"# Ge-Ge dimer curve (LAMMPS, pair_style {lammps_pair.label(pot)})  |  pot: {pot}\n")
         f.write("# distance[A]  energy[eV]\n")
         for r, e in zip(distances, energies):
             f.write(f"  {r:.4f}  {e:.6f}\n")
@@ -98,7 +102,11 @@ def run(
 
     r_min_e = distances[int(np.argmin(energies))]
     print(f"  Minimum energy {energies.min():.4f} eV at r = {r_min_e:.3f} A")
-    plot(distances, energies, outdir, extra)
+    plot(distances, energies, outdir, extra, curve_label=_curve_label(pot))
+
+
+def _curve_label(pot) -> str:
+    return f"{lammps_pair.model_label(pot, default='NLH+MTP')} (LAMMPS)"
 
 
 def _load_curve(path: Path) -> np.ndarray:
@@ -109,7 +117,7 @@ def _load_curve(path: Path) -> np.ndarray:
 
 
 def plot(distances: np.ndarray, energies: np.ndarray, outdir: Path,
-         extra: dict[str, Path] | None = None) -> None:
+         extra: dict[str, Path] | None = None, curve_label: str = "NLH+MTP (LAMMPS)") -> None:
     """dimer_curve.png; `extra` = {label: file} curves (e.g. GAP) overlaid on every panel."""
     curves = {k: _load_curve(Path(v)) for k, v in (extra or {}).items()}
     # --- Plot: matches the original plot-poteng.py layout ---
@@ -136,7 +144,7 @@ def plot(distances: np.ndarray, energies: np.ndarray, outdir: Path,
             m = (data_table[:, 0] >= 0) & (data_table[:, 0] <= 1)
             ax[0].plot(data_table[m, 0], data_table[m, 1], color=color[0], label="NLH")
         m = (distances >= 0) & (distances <= 1)
-        ax[0].plot(distances[m], energies[m], '--', color=color[1], label="NLH+MTP (LAMMPS)")
+        ax[0].plot(distances[m], energies[m], '--', color=color[1], label=curve_label)
         overlay(ax[0], 0, 1, label=False)
         ax[0].set_xlabel("Distance (Å)", fontsize=14)
         ax[0].set_ylabel("Potential Energy (eV)", fontsize=14)
@@ -150,7 +158,7 @@ def plot(distances: np.ndarray, energies: np.ndarray, outdir: Path,
             m = (data_table[:, 0] >= 1) & (data_table[:, 0] <= 3)
             ax[1].plot(data_table[m, 0], data_table[m, 1], color=color[0], label="NLH")
         m = (distances >= 1) & (distances <= 3)
-        ax[1].plot(distances[m], energies[m], '--', color=color[1], label="NLH+MTP (LAMMPS)")
+        ax[1].plot(distances[m], energies[m], '--', color=color[1], label=curve_label)
         if data_dft is not None:
             m = (data_dft[:, 0] >= 1.0) & (data_dft[:, 0] <= 3.0)
             ax[1].plot(data_dft[m, 0], data_dft[m, 1], 'o', ms=4, color=color[2], label="DFT")
@@ -208,10 +216,10 @@ def main() -> None:
                         help="Output directory (default: results/tests/<pot's parent dir "
                              "name>/dimer_curve, e.g. --pot results/potentials/pot_660277/pot.almtp "
                              "-> results/tests/pot_660277/dimer_curve)")
-    parser.add_argument("--backend", choices=["lammps"], default="lammps",
-                        help="Evaluation backend; only LAMMPS (pair_style mtp+nlh) is "
-                             "supported. Runs DEFAULT_LAMMPS, prefixed with 'srun' when "
-                             "inside a SLURM job (default: lammps)")
+    parser.add_argument("--backend", choices=["lammps", "quip"], default="lammps",
+                        help="Evaluation backend: LAMMPS pair_style mtp+nlh (default; runs "
+                             "DEFAULT_LAMMPS, prefixed with 'srun' when inside a SLURM job) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--lammps", default=None,
                         help="Override the LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              f"(default: [srun] {DEFAULT_LAMMPS})")
@@ -221,21 +229,22 @@ def main() -> None:
                              "absolute energies, as plotted for MTP/DFT. Repeatable.")
     parser.add_argument("--plot-only", action="store_true",
                         help="Skip the LAMMPS scan; replot from <outdir>/dimer_curve_mtp.txt")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
+    lammps_pair.setup_backend(args)
     extra = dict(e.split("=", 1) for e in args.extra)
 
     if args.lammps is None:
         args.lammps = f"srun {DEFAULT_LAMMPS}" if "SLURM_JOB_ID" in os.environ else DEFAULT_LAMMPS
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "dimer_curve"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "dimer_curve"
     else:
         outdir = Path(args.outdir)
 
     if args.plot_only:
         r, e = _load_curve(outdir / "dimer_curve_mtp.txt").T
-        plot(r, e, outdir, extra)
+        plot(r, e, outdir, extra, curve_label=_curve_label(args.pot))
         return
 
     run(

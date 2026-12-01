@@ -25,6 +25,8 @@ Usage:
         --method lammps-nlh --lammps "srun /path/to/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import shlex
@@ -45,6 +47,7 @@ import ase.io  # noqa: F401
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 from utils import calc_efs, write_bare_cfg
+import lammps_pair
 
 DEFAULT_TRAIN_CONFIG = "config/training.yaml"
 DEFAULT_AL_CONFIG = "config/active_learning.yaml"
@@ -167,9 +170,8 @@ def _run_lammps_forces_nlh(
     """Same as _run_lammps_forces but with pair_style hybrid/overlay mtp nlh
     (config/lammps/phonon_dispersion_mtp.in) instead of pair_style mlip —
     for potentials whose radial basis type pair_style mlip can't load.
+    The pair block goes through lammps_pair.apply (SW dir / GAP .xml --pot).
     """
-    from ase.io import write as ase_write
-
     template = LAMMPS_TEMPLATE_NLH.read_text()
     pot_abs = str(Path(pot).resolve())
     lammps_dir = outdir / "lammps"
@@ -180,8 +182,7 @@ def _run_lammps_forces_nlh(
         disp_dir.mkdir(parents=True, exist_ok=True)
 
         atoms = _phonopy_to_ase(sc)
-        ase_write(str(disp_dir / "structure.lammps"), atoms,
-                  format="lammps-data", atom_style="atomic")
+        lammps_pair.write_data(disp_dir / "structure.lammps", atoms, pot)
 
         text = (
             template
@@ -189,6 +190,7 @@ def _run_lammps_forces_nlh(
             .replace("${POT_PATH}", pot_abs)
             .replace("${MASS}", str(GE_MASS))
         )
+        text = lammps_pair.apply(text, pot)
         (disp_dir / "in.phonon").write_text(text)
 
         cmd = shlex.split(lammps_cmd) + ["-in", "in.phonon", "-log", "log.lammps", "-screen", "none"]
@@ -394,6 +396,7 @@ def _plot_dispersion(
     exp_data=None,
     mtp_dos=None,
     dft_dos_data=None,
+    model_label: str = "MTP",
 ) -> None:
     """Save phonon_dispersion.png: band structure (left) + total DOS (right).
 
@@ -490,7 +493,7 @@ def _plot_dispersion(
     legend_handles, legend_labels = [], []
     if mtp_handle is not None:
         legend_handles.append(mtp_handle)
-        legend_labels.append("MTP")
+        legend_labels.append(model_label)
     if dft_handle is not None:
         legend_handles.append(dft_handle)
         legend_labels.append("DFT")
@@ -520,7 +523,7 @@ def _plot_dispersion(
         mtp_freq_dos, mtp_dos_vals = mtp_dos
         mask = mtp_freq_dos >= 0
         ax_dos.plot(mtp_dos_vals[mask], mtp_freq_dos[mask],
-                    color="tab:blue", lw=1.1, label="MTP")
+                    color="tab:blue", lw=1.1, label=model_label)
 
     ax_dos.set_xlim(left=0)
     ax_dos.set_xlabel("DOS\n(states/THz)", fontsize=10)
@@ -586,7 +589,7 @@ def run(
 
     if method in ("lammps-mlip", "lammps-nlh"):
         run_forces = _run_lammps_forces if method == "lammps-mlip" else _run_lammps_forces_nlh
-        pair_style = "pair_style mlip" if method == "lammps-mlip" else "pair_style mtp+nlh"
+        pair_style = "pair_style mlip" if method == "lammps-mlip" else f"pair_style {lammps_pair.label(pot)}"
         print(f"  Method: LAMMPS force evaluation ({pair_style}, {lammps_cmd})")
         cache = outdir / "lammps_forces.npz"
         if cache.exists():
@@ -677,6 +680,7 @@ def run(
         band_dict, _LABELS, outdir,
         dft_data=dft_data, exp_data=exp_data,
         mtp_dos=mtp_dos, dft_dos_data=dft_dos_data,
+        model_label=lammps_pair.model_label(pot),
     )
 
     # Write frequencies.txt for programmatic inspection
@@ -734,13 +738,15 @@ def main() -> None:
                         help="Training YAML config (provides mlp_binary)")
     parser.add_argument("--mlp", default=None,
                         help="Override mlp binary path")
-    parser.add_argument("--method", choices=["mtp", "lammps-mlip", "lammps-nlh"], default="mtp",
+    parser.add_argument("--method", choices=["mtp", "lammps-mlip", "lammps-nlh", "quip"], default="mtp",
                         help="'mtp' (default): mlp calculate_efs on displaced supercells. "
                              "'lammps-mlip': run LAMMPS (pair_style mlip) per displaced "
                              "supercell, as in the ilearn workflow. "
                              "'lammps-nlh': run LAMMPS (pair_style hybrid/overlay mtp nlh) "
                              "per displaced supercell — for potentials whose radial basis "
-                             "type neither of the other two methods can load.")
+                             "type neither of the other two methods can load. "
+                             "'quip': the lammps-nlh path with LAMMPS pair_style quip "
+                             "(--pot = GAP .xml).")
     parser.add_argument("--al-config", default=DEFAULT_AL_CONFIG,
                         help="Active-learning YAML config (provides lammps_binary; "
                              "--method lammps-mlip only)")
@@ -748,7 +754,9 @@ def main() -> None:
                         help="Override LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              "(--method lammps-mlip / lammps-nlh only; lammps-nlh default: "
                              f"{DEFAULT_LAMMPS_NLH})")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
+    lammps_pair.setup_backend(args, attr="method", lammps_value="lammps-nlh")
 
     mlp = args.mlp
     if args.method == "mtp" and mlp is None:
@@ -764,8 +772,7 @@ def main() -> None:
             lammps_cmd = DEFAULT_LAMMPS_NLH
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "phonon_dispersion"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "phonon_dispersion"
     else:
         outdir = Path(args.outdir)
 

@@ -20,6 +20,8 @@ Usage:
         --lammps "srun /projappl/project_2012355/CODE/lammps-MTP/src/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import shlex
 import subprocess
@@ -80,12 +82,10 @@ def _run_lammps_energy(
 ) -> float:
     """Single-point total energy [eV] of one configuration via LAMMPS."""
     from ase import Atoms
-    from ase.io import write as ase_write
 
     workdir.mkdir(parents=True, exist_ok=True)
     atoms = Atoms(symbols=["Ge"] * len(pos), cell=cell, positions=pos, pbc=True)
-    ase_write(str(workdir / "structure.lammps"), atoms,
-              format="lammps-data", atom_style="atomic")
+    lammps_pair.write_data(workdir / "structure.lammps", atoms, pot)
 
     text = (
         LAMMPS_TEMPLATE.read_text()
@@ -242,7 +242,7 @@ def run(
         epa = [e / n_atoms for e in energies]
 
         fig, ax = plt.subplots(figsize=(7, 5))
-        ax.plot(vpa, epa, "o", ms=5, color="tab:blue", label=f"MTP{backend_tag}")
+        ax.plot(vpa, epa, "o", ms=5, color="tab:blue", label=f"{lammps_pair.model_label(pot)}{backend_tag}")
         if eos is not None:
             v_fit = np.linspace(min(volumes), max(volumes), 300)
             e_fit = _bm3(v_fit, *eos)
@@ -284,22 +284,23 @@ def main() -> None:
                         help="Number of volume points (default: 20)")
     parser.add_argument("--vrange",  type=float, default=0.30,
                         help="Fractional volume range (default: 0.30 → ±15%%)")
-    parser.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw"], default="mlp",
+    parser.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' calculate_efs (default) or "
                              "'lammps' (pair_style mtp+nlh — for potentials 'mlp' "
                              "can't load) or 'lammps-sw' (SW + NLH table, --pot = its "
-                             "directory; see src/utils/lammps_pair.py)")
+                             "directory) or 'quip' (LAMMPS pair_style quip, --pot = GAP "
+                             ".xml); see src/utils/lammps_pair.py")
     parser.add_argument("--config",  default=DEFAULT_TRAIN_CONFIG,
                         help="Training YAML config (provides mlp_binary; --backend mlp only)")
     parser.add_argument("--mlp",     default=None,
                         help="Override mlp binary path (--backend mlp only)")
     parser.add_argument("--lammps",  default=DEFAULT_LAMMPS,
                         help="LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
-                             f"(--backend lammps only; default: {DEFAULT_LAMMPS})")
+                             f"(--backend lammps only; default: {DEFAULT_LAMMPS}; "
+                             "quip default: $LAMMPS_QUIP_CMD or 'srun --mpi=pmix --exact -n $SLURM_NTASKS lmp')")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
-    if args.backend == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
-        args.backend = "lammps"
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     mlp = args.mlp
     if args.backend == "mlp" and mlp is None:
@@ -307,8 +308,7 @@ def main() -> None:
             mlp = yaml.safe_load(f)["mlp_binary"]
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "energy_volume"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "energy_volume"
     else:
         outdir = Path(args.outdir)
 

@@ -91,7 +91,7 @@ pair_coeff  1 1 nlh 32 32 0.05121 0.50355 0.44524 49.82156 12.56998 4.13684 1.28
 
 
 def _pair_block(pot: str) -> str:
-    """mtp+nlh block, or the SW block if `pot` is the SW directory (lammps_pair.apply)."""
+    """mtp+nlh block, or the SW / QUIP block if `pot` is the SW directory / a GAP .xml (lammps_pair.apply)."""
     return lammps_pair.apply(PAIR_BLOCK.format(pot=pot) + "\n", pot).rstrip("\n")
 
 _HEADER = """units       metal
@@ -179,7 +179,7 @@ unfix       relax
 
 write_data  a_c_slab.lammps nocoeff
 """
-    (workdir / "in.prep").write_text(text, encoding="utf-8")
+    (workdir / "in.prep").write_text(lammps_pair.set_mass(text, pot), encoding="utf-8")
     return {"a0": a0, "orient": orient, "nx": nx, "ny": ny, "nz": nz, "Lz": Lz,
             "z_amor_lo": z_lo, "z_amor_hi": z_hi,
             "n_atoms": o["n_cell"] * nx * ny * nz, "T_melt": T_melt, "steps_melt": steps_melt,
@@ -206,7 +206,7 @@ dump_modify dmp sort id
 run         {steps}
 write_data  final.lammps nocoeff
 """
-    (workdir / "in.anneal").write_text(text, encoding="utf-8")
+    (workdir / "in.anneal").write_text(lammps_pair.set_mass(text, pot), encoding="utf-8")
 
 
 def _run_lammps(lammps: str, np_cores: int, workdir: Path, in_name: str, log_name: str) -> float:
@@ -523,9 +523,11 @@ def main() -> None:
                                             "(LAMMPS mtp+nlh + OVITO IdentifyDiamond)")
     p.add_argument("--pot", default=None, help="mtp+nlh potential (.mtp), or the SW directory with "
                                                 "--backend lammps-sw; required except for --stage analyze")
-    p.add_argument("--backend", choices=["lammps", "lammps-sw"], default="lammps",
+    p.add_argument("--backend", choices=["lammps", "lammps-sw", "quip"], default="lammps",
                    help="'lammps' (default): pair_style mtp+nlh. 'lammps-sw': SW + NLH table, "
-                        "--pot = its directory (src/utils/lammps_pair.py); ~4 GB per MPI rank")
+                        "--pot = its directory (src/utils/lammps_pair.py); ~4 GB per MPI rank. "
+                        "'quip': LAMMPS pair_style quip, --pot = GAP .xml (use e.g. --lammps "
+                        "'srun --mpi=pmix --exact lmp' --np N)")
     p.add_argument("--tm", type=float, default=MTP_TM_K,
                    help=f"Tm of the potential, K, for the T > Tm note only (default: {MTP_TM_K:.0f})")
     p.add_argument("--stage", choices=["all", "prep", "anneal", "analyze"], default="all",
@@ -575,6 +577,7 @@ def main() -> None:
     p.add_argument("--outdir", default=None,
                    help="Output directory (default: results/tests/<pot's parent dir name>/"
                         "amorphous_regrowth)")
+    lammps_pair.add_cli_args(p)
     args = p.parse_args()
     for ax, n in zip(("nx", "ny", "nz"), ORIENTS[args.orient]["reps"]):
         if getattr(args, ax) is None:
@@ -582,12 +585,14 @@ def main() -> None:
 
     if args.stage != "analyze" and args.pot is None:
         p.error("--pot is required unless --stage analyze")
-    if args.backend == "lammps-sw" and args.stage != "analyze":
-        lammps_pair.check_sw(args.pot)
+    if args.stage != "analyze":
+        lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
+    else:
+        lammps_pair.configure(args.xml_label, args.label)
     if args.outdir is None:
         if args.pot is None:
             p.error("--outdir is required when --pot is omitted")
-        outdir = Path("results/tests") / Path(args.pot).resolve().parent.name / "amorphous_regrowth"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "amorphous_regrowth"
     else:
         outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)

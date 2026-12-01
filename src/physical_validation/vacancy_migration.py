@@ -22,6 +22,8 @@ Usage:
         --a0 5.7547 --lammps "srun /projappl/project_2012355/CODE/lammps-MTP/src/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import sys
 from pathlib import Path
@@ -123,18 +125,19 @@ def build_neb_endpoints(a0: float, hop_shell: int, repeat: tuple = (2, 2, 2)):
 # NEB runner
 # ---------------------------------------------------------------------------
 
-def _save_neb_images(images, outdir: Path) -> None:
+def _save_neb_images(images, outdir: Path, pot=None) -> None:
     """Write each NEB image (initial, intermediates, final) to xyz+POSCAR+lammps-data+cfg."""
     from ase.io import write as ase_write
     outdir.mkdir(parents=True, exist_ok=True)
+    if pot is None:  # a QUIP pot adds type labels/masses to the .data files
+        pot = getattr(images[0].calc, "pot", None)
     n = len(images)
     for i, img in enumerate(images):
         tag = "initial" if i == 0 else "final" if i == n - 1 else f"image{i:02d}"
         base = outdir / f"{i:02d}_{tag}"
         ase_write(str(base.with_suffix(".xyz")), img, format="extxyz")
         ase_write(str(base.with_suffix(".POSCAR")), img, format="vasp")
-        ase_write(str(base.with_suffix(".data")), img,
-                  format="lammps-data", atom_style="atomic")
+        lammps_pair.write_data(base.with_suffix(".data"), img, pot)
         cell = img.get_cell().array
         pos = img.get_positions()
         types = [0] * len(img)  # single-species Ge (SPECIES_MAP: {"Ge": 0})
@@ -353,7 +356,7 @@ def run(pot: str, outdir: Path, a0: float,
         for ax, (label, (arc, energies, barrier)) in zip(axes[0], neb_results.items()):
             _plot_neb_path(ax, label, arc, energies, barrier)
         backend_tag = "" if backend == "mlp" else " (LAMMPS)"
-        fig.suptitle(f"Ge Vacancy Migration — MTP{backend_tag}", fontsize=12)
+        fig.suptitle(f"Ge Vacancy Migration — {lammps_pair.model_label(pot)}{backend_tag}", fontsize=12)
         fig.tight_layout()
         png = outdir / "vacancy_migration.png"
         fig.savefig(png, dpi=150)
@@ -390,23 +393,22 @@ def main() -> None:
                         help="Gaussian random displacement [Å] of every atom of both endpoints before "
                              "relaxing (fixed seed; default 0 = none). Needed for SW, whose unrelaxed "
                              "vacancy has exactly zero forces by symmetry and never relaxes")
-    parser.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw"], default="mlp",
+    parser.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' calculate_efs (default) or "
                              "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load) or "
-                             "'lammps-sw' (SW + NLH table, --pot = its directory)")
+                             "'lammps-sw' (SW + NLH table, --pot = its directory) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--mlp", default=MLP_DEFAULT,
                         help="mlp binary path (--backend mlp only)")
     parser.add_argument("--lammps", default=DEFAULT_LAMMPS,
                         help="LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              f"(--backend lammps only; default: {DEFAULT_LAMMPS})")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
-    if args.backend == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
-        args.backend = "lammps"
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "vacancy_migration"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "vacancy_migration"
     else:
         outdir = Path(args.outdir)
 

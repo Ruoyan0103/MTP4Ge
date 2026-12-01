@@ -87,6 +87,8 @@ Usage:
     sbatch scripts/submit_interstitial_migration.sh results/potentials/pot_1019/bal.mtp --a0 5.7609
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import sys
 from pathlib import Path
@@ -364,7 +366,7 @@ def run(pot: str, outdir: Path, a0: float, paths, supercell,
         results[path] = r
         try:
             initial, final, lattice, moved = build_path(path, a0, supercell)
-            _save_neb_images([initial, final], pdir / "built")
+            _save_neb_images([initial, final], pdir / "built", pot)
             print(f"    {len(initial)} atoms; moved atoms {moved}")
             for tag, at in (("built initial", initial), ("built final", final)):
                 lab, det = classify_sia(at, lattice, supercell)
@@ -485,7 +487,7 @@ def run(pot: str, outdir: Path, a0: float, paths, supercell,
         for ax, (path, r) in zip(axes[0], ok.items()):
             _plot_path(ax, path, r)
         tag = "" if backend == "mlp" else " (LAMMPS)"
-        fig.suptitle(f"Ge self-interstitial migration — MTP{tag}", fontsize=12)
+        fig.suptitle(f"Ge self-interstitial migration — {lammps_pair.model_label(pot)}{tag}", fontsize=12)
         fig.tight_layout()
         png = outdir / "interstitial_migration.png"
         fig.savefig(png, dpi=150)
@@ -522,23 +524,22 @@ def main() -> None:
     parser.add_argument("--outdir", default=None,
                         help="Output directory (default: results/tests/<pot's parent dir "
                              "name>/interstitial_migration)")
-    parser.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw"], default="mlp",
+    parser.add_argument("--backend", choices=["mlp", "lammps", "lammps-sw", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' calculate_efs (default) or "
                              "'lammps' (pair_style mtp+nlh — required for mtp+nlh potentials) or "
-                             "'lammps-sw' (SW + NLH table, --pot = its directory)")
+                             "'lammps-sw' (SW + NLH table, --pot = its directory) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--mlp", default=MLP_DEFAULT,
                         help="mlp binary path (--backend mlp only)")
     parser.add_argument("--lammps", default=DEFAULT_LAMMPS,
                         help="LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              f"(--backend lammps only; default: {DEFAULT_LAMMPS})")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
-    if args.backend == "lammps-sw":
-        lammps_pair.check_sw(args.pot)
-        args.backend = "lammps"
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "interstitial_migration"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "interstitial_migration"
     else:
         outdir = Path(args.outdir)
 

@@ -28,6 +28,8 @@ Usage:
     python src/utils/convert_format.py --from poscar --to cfg --input data/AL/Int/B/POSCAR
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import sys

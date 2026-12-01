@@ -41,6 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
 from utils import compute_rdf, coordination_number, load_ref_rdf, read_lammps_dump
 from energy_volume import DEFAULT_LAMMPS as DEFAULT_LAMMPS_NLH
+import lammps_pair
 
 LAMMPS_DEFAULT = "lmp_mpi"
 _GE_MASS_AMU = 72.630
@@ -76,6 +77,7 @@ def write_liquid_input(
     seed: int = 12345,
     dump_every: int = 100,
     backend: str = "lammps-nlh",
+    timestep: float = 0.0005,
 ) -> int:
     """Write LAMMPS input for liquid Ge NPT→NVT MD.
 
@@ -101,7 +103,7 @@ mass        1 {_GE_MASS_AMU}
 
 neighbor    2.0 bin
 neigh_modify delay 0 every 1 check yes
-timestep    0.0005   # ps  (0.5 fs)
+timestep    {timestep}   # ps  ({timestep*1000:g} fs)
 thermo      100
 thermo_style custom step time temp press vol etotal
 
@@ -132,6 +134,8 @@ undump      dmp
 
 write_data  final.lammps
 """
+    if backend == "lammps-nlh":  # SW dir / GAP .xml pot: swap the mtp+nlh block (no-op for MTP)
+        lammps_in = lammps_pair.apply(lammps_in, pot_path)
     tmp = tempfile.NamedTemporaryFile(mode='w', dir='/tmp', delete=False, suffix='.liquid')
     try:
         tmp.write(lammps_in)
@@ -189,6 +193,8 @@ def run(
     nbins: int,
     ref_path: str | None = None,
     backend: str = "lammps-mlip",
+    timestep: float = 0.0005,
+    dump_every: int = 100,
 ) -> None:
     """Execute the full liquid RDF workflow.
 
@@ -201,7 +207,7 @@ def run(
     outdir.mkdir(parents=True, exist_ok=True)
 
     n_atoms = 8 * nx * ny * nz
-    total_time_ps = (steps_nvt_pre + steps_npt + steps_nvt) * 0.0005
+    total_time_ps = (steps_nvt_pre + steps_npt + steps_nvt) * timestep
 
     print(f"  Liquid Ge at {T:.0f} K  |  {n_atoms} atoms  "
           f"({nx}x{ny}x{nz} diamond cells, a0={a0} A)")
@@ -216,13 +222,12 @@ def run(
         print(f"  LAMMPS dump is found at {dump}, skip lammps simulation, plot rdf directly")
     else:
         pot_abs = str(Path(pot).resolve())
-        dump_every = 100  # per spec: dump every 100 steps during NVT
 
         n_atoms_written = write_liquid_input(
             workdir, pot_abs,
             nx=nx, ny=ny, nz=nz, a0=a0,
             T=T, steps_nvt_pre=steps_nvt_pre, steps_npt=steps_npt, steps_nvt=steps_nvt,
-            dump_every=dump_every, backend=backend,
+            dump_every=dump_every, backend=backend, timestep=timestep,
         )
         assert n_atoms_written == n_atoms
 
@@ -288,7 +293,7 @@ def run(
         import matplotlib.pyplot as plt
 
         fig, ax = plt.subplots(figsize=(8, 5))
-        ax.plot(r, g_r, color="tab:purple", lw=1.5, label="MTP")
+        ax.plot(r, g_r, color="tab:purple", lw=1.5, label=lammps_pair.model_label(pot))
         ax.axhline(1.0, color="gray", lw=0.8, ls="--")
 
         # Auto-load all rdf_*.dat from the reference/liquid_rdf directory
@@ -313,7 +318,7 @@ def run(
                    label=f"1st peak: {r_peak:.2f} A")
         ax.set_xlabel("r (A)", fontsize=12)
         ax.set_ylabel("g(r)", fontsize=12)
-        backend_tag = "" if backend == "lammps-mlip" else " (mtp+nlh)"
+        backend_tag = "" if backend == "lammps-mlip" else f" ({lammps_pair.label(pot)})"
         ax.set_title(
             f"Liquid Ge g(r) at {T:.0f} K{backend_tag}  "
             f"[p = {density_gcm3:.2f} g/cm3]",
@@ -377,9 +382,18 @@ def main() -> None:
         help="NVT production steps (default: 1 ps)"
     )
     parser.add_argument(
-        "--backend", choices=["lammps-mlip", "lammps-nlh"], default="lammps-mlip",
+        "--timestep", type=float, default=0.0005,
+        help="MD timestep in ps (default: 0.0005 = 0.5 fs)"
+    )
+    parser.add_argument(
+        "--dump-every", type=int, default=100,
+        help="Dump a frame every N steps in all stages; stage-2 frames are used for g(r) (default: 100)"
+    )
+    parser.add_argument(
+        "--backend", choices=["lammps-mlip", "lammps-nlh", "quip"], default="lammps-mlip",
         help="'lammps-mlip' (default): pair_style mlip. 'lammps-nlh': pair_style "
-             "hybrid/overlay mtp nlh — for potentials 'lammps-mlip' can't load."
+             "hybrid/overlay mtp nlh — for potentials 'lammps-mlip' can't load. "
+             "'quip': LAMMPS pair_style quip (--pot = GAP .xml)."
     )
     parser.add_argument(
         "--lammps", default=None,
@@ -404,15 +418,16 @@ def main() -> None:
         "--ref", default=None,
         help="Optional path to reference RDF data file for overlay"
     )
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
+    lammps_pair.setup_backend(args, lammps_value="lammps-nlh")
 
     lammps = args.lammps
     if lammps is None:
         lammps = LAMMPS_DEFAULT if args.backend == "lammps-mlip" else DEFAULT_LAMMPS_NLH
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "liquid_rdf"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "liquid_rdf"
     else:
         outdir = Path(args.outdir)
 
@@ -432,6 +447,8 @@ def main() -> None:
         nbins=args.nbins,
         ref_path=args.ref,
         backend=args.backend,
+        timestep=args.timestep,
+        dump_every=args.dump_every,
     )
 
 if __name__ == "__main__":

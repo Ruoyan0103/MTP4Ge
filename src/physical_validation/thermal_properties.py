@@ -28,6 +28,8 @@ Usage:
         --lammps "srun /projappl/project_2012355/CODE/lammps-MTP/src/lmp_mpi"
 """
 
+from __future__ import annotations  # PEP 604 annotations on Python 3.9 (ovito-env)
+
 import argparse
 import re
 import sys
@@ -41,6 +43,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "utils"))
 from utils import calc_efs, write_bare_cfg
 from energy_volume import DEFAULT_LAMMPS, _run_lammps_energy
 from phonon_dispersion import _run_lammps_forces_nlh
+import lammps_pair
 
 DEFAULT_TRAIN_CONFIG = "config/training.yaml"
 
@@ -136,6 +139,7 @@ def _plot_thermal(
     bm_vals: np.ndarray,
     outdir: Path,
     ref_dir: Path,
+    model_label: str = "MTP",
 ) -> None:
     """Save thermal_properties.png: 3-panel figure matching combined.py style."""
     try:
@@ -166,7 +170,7 @@ def _plot_thermal(
     if dft_te is not None:
         ax.plot(dft_te[:, 0], dft_te[:, 1] / 3.0,
                 label='DFT', color='black', linewidth=1)
-    ax.plot(te_temps, alpha_V / 3.0, label='MTP', color='red', linewidth=1)
+    ax.plot(te_temps, alpha_V / 3.0, label=model_label, color='red', linewidth=1)
     exp_te = _load_ref(exp_dir / 'thermal_expansion_Reeber1996.dat', skiprows=1)
     if exp_te is not None:
         ax.scatter(exp_te[:, 0], exp_te[:, 1] / 1e6, marker='*',
@@ -187,7 +191,7 @@ def _plot_thermal(
     if dft_cp is not None:
         ax.plot(dft_cp[:, 0], dft_cp[:, 1] / 2.0,
                 label='DFT', color='black', linewidth=1)
-    ax.plot(cp_temps, cp_vals, label='MTP', color='red', linewidth=1)
+    ax.plot(cp_temps, cp_vals, label=model_label, color='red', linewidth=1)
     cp_exp_cfg = [
         ('heat_capacity_Estermann1952.dat', 'Exp. Estermann et al.', 'blue',   '^'),
         ('heat_capacity_Flubacher1953.dat', 'Exp. Flubacher et al.', 'green',  's'),
@@ -214,7 +218,7 @@ def _plot_thermal(
     if dft_bm is not None:
         ax.plot(dft_bm[:, 0], dft_bm[:, 1],
                 label='DFT', color='black', linewidth=1)
-    ax.plot(bm_temps, bm_vals, label='MTP', color='red', linewidth=1)
+    ax.plot(bm_temps, bm_vals, label=model_label, color='red', linewidth=1)
     bm_exp = _load_ref(exp_dir / 'bulk_modulus_Yin1982.dat', skiprows=1)
     if bm_exp is not None:
         if len(bm_exp.shape) == 1:
@@ -467,6 +471,7 @@ def run(
         bm_temps, bm_vals,
         outdir,
         Path("src/physical_validation/reference"),
+        model_label=lammps_pair.model_label(pot),
     )
 
     # --- Sanity check at 300 K ---
@@ -516,9 +521,10 @@ def main() -> None:
                         help="Output directory (default: results/tests/<pot's parent dir "
                              "name>/thermal_properties, e.g. --pot results/potentials/pot_660277/pot.almtp "
                              "-> results/tests/pot_660277/thermal_properties)")
-    parser.add_argument("--backend", choices=["mlp", "lammps"], default="mlp",
+    parser.add_argument("--backend", choices=["mlp", "lammps", "quip"], default="mlp",
                         help="Evaluation engine: 'mlp' calculate_efs (default) or "
-                             "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load)")
+                             "'lammps' (pair_style mtp+nlh — for potentials 'mlp' can't load) or "
+                             "'quip' (LAMMPS pair_style quip, --pot = GAP .xml)")
     parser.add_argument("--config", default=DEFAULT_TRAIN_CONFIG,
                         help="Training YAML config (provides mlp_binary; --backend mlp only)")
     parser.add_argument("--mlp", default=None,
@@ -526,7 +532,9 @@ def main() -> None:
     parser.add_argument("--lammps", default=DEFAULT_LAMMPS,
                         help="LAMMPS command, e.g. 'srun /path/to/lmp_mpi' "
                              f"(--backend lammps only; default: {DEFAULT_LAMMPS})")
+    lammps_pair.add_cli_args(parser)
     args = parser.parse_args()
+    lammps_pair.setup_backend(args, default_lammps=DEFAULT_LAMMPS)
 
     mlp = args.mlp
     if args.backend == "mlp" and mlp is None:
@@ -534,8 +542,7 @@ def main() -> None:
             mlp = yaml.safe_load(f)["mlp_binary"]
 
     if args.outdir is None:
-        run_name = Path(args.pot).resolve().parent.name
-        outdir = Path("results/tests") / run_name / "thermal_properties"
+        outdir = Path("results/tests") / lammps_pair.run_name(args.pot) / "thermal_properties"
     else:
         outdir = Path(args.outdir)
 
